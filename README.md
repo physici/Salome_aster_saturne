@@ -184,3 +184,30 @@ FEM-compilation/
 ├── state/                  # checkpoint stamps (<stage>.done)
 └── downloads/              # miscellaneous downloads
 ```
+
+## Code aster log 
+
+                       -- CODE_ASTER -- VERSION : DÉVELOPPEMENT (unstable) --                       
+                               Version 17.3.2 modifiée le 10/07/2026                                
+                                    révision n/a - branche 'n/a'                                    
+                                   Copyright EDF R&D 1991 - 2026                                    
+                                                                                                    
+                              Exécution du : Fri Jul 10 12:51:52 2026                               
+                                   Nom de la machine : host                                   
+                                        Architecture : 64bit                                        
+                                    Type de processeur : x86_64                                     
+       Système d'exploitation : Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.43        
+                                  Langue des messages : en (UTF-8)                                  
+                                     Version de Python : 3.9.2                                      
+                                     Version de NumPy : 1.19.5                                      
+                                      Parallélisme MPI : actif                                      
+                                   Rang du processeur courant : 0                                   
+                               Nombre de processeurs MPI utilisés : 1                               
+                                    Parallélisme OpenMP : actif                                     
+                              Nombre de processus OpenMP utilisés : 1                               
+                               Version de la librairie HDF5 : 1.10.9                                
+                                Version de la librairie MED : 4.1.1                                 
+                               Version de la librairie MFront : 4.2.0                               
+                               Version de la librairie MUMPS : 5.6.2                                
+                              Version de la librairie PETSc : 3.20.5p0                              
+                               Version de la librairie SCOTCH : 7.0.4                               
