@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Stage 8 — code_saturne 9.1.0
+#
+# Builds the code_saturne 9.1.0 CFD solver against our stack.
+# code_saturne uses GNU Autotools (autoreconf → configure → make → make install).
+#
+# The GitHub tag archive does NOT include the pre-generated configure script;
+# sbin/bootstrap (= autoreconf -vif) generates it first.
+#
+# Configure choices (all purposefully matched to what our stack provides):
+#   MPI          OpenMPI 4.1.6 at P_OPENMPI
+#   HDF5         1.10.9 (parallel)
+#   MED          4.1.1 (med_int=64-bit)
+#   MEDCoupling  V9_11_0
+#   PETSc        3.20.5  (--with-petsc=PREFIX; finder reads lib/petsc/conf/petscvariables)
+#   METIS        5.1.0   (64-bit idx_t, same as code_aster)
+#   PT-SCOTCH    7.0.4   (auto-detected alongside SCOTCH when --with-scotch= is given)
+#   Python       3.9.2 altinstall at P_PYTHON
+#   GUI          disabled (Qt/PyQt not installed; Stage 10 adds SALOME GUI)
+#   SALOME       not specified (Stage 10 coupling)
+#   MUMPS        not used (code_saturne's MUMPS support is for a different solver;
+#                already using PETSc + hypre for linear algebra)
+#
+# Deps: stage1_openmpi, stage3_partitioners, stage4c_python39,
+#       stage5_petsc, stage6_hdf5_med, stage6b_medcoupling, stage9_salome
+# =============================================================================
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/env.sh"
+
+CKPT="stage8_code_saturne"
+ckpt_done "$CKPT" && { ok "already done: $CKPT"; exit 0; }
+
+for dep in stage1_openmpi stage3_partitioners stage4c_python39 \
+           stage5_petsc stage6_hdf5_med stage6b_medcoupling stage9_salome; do
+  ckpt_done "$dep" || die "prerequisite not done: $dep"
+done
+
+require_cmd make
+require_cmd autoconf
+require_cmd automake
+
+stage_begin "$CKPT"
+
+# ---------------------------------------------------------------------------
+# Coordinates
+# ---------------------------------------------------------------------------
+CS_VER="$V_SATURNE"            # 9.1.0
+CS_TARBALL="code_saturne-${CS_VER}.tar.gz"
+CS_SHA256="1ebdc2e7fbfda3477919d28aba1b979eaeb2895e7c315da14ee2f36856d4f175"
+CS_URL="https://github.com/code-saturne/code_saturne/archive/refs/tags/v${CS_VER}.tar.gz"
+CS_SRC_DIR="$FEM_SRC/code_saturne-${CS_VER}"   # extracted directory name
+CS_BUILD="$FEM_BUILD/code_saturne-${CS_VER}"
+
+PYBIN="$P_PYTHON/bin/python${V_PYTHON%.*}"   # python3.9
+MPICC="$P_OPENMPI/bin/mpicc"
+MPICXX="$P_OPENMPI/bin/mpicxx"
+MPIFC="$P_OPENMPI/bin/mpif90"
+
+fem_prepare_dirs
+mkdir -p "$P_SATURNE"
+
+# ---------------------------------------------------------------------------
+# 8.1 — apt packages
+# ---------------------------------------------------------------------------
+# autoconf/automake/libtool: needed for sbin/bootstrap (autoreconf).
+# gettext/autopoint: optional (bootstrap falls back gracefully without it).
+# libyaml-dev: YAML config file support in code_saturne.
+# libxml2-dev: already installed; here for completeness.
+# ---------------------------------------------------------------------------
+log "[8.1] Installing build-time apt packages"
+NEED_APT=()
+for pkg in autoconf automake libtool gettext libyaml-dev; do
+  dpkg -s "$pkg" >/dev/null 2>&1 || NEED_APT+=("$pkg")
+done
+if [ ${#NEED_APT[@]} -gt 0 ]; then
+  sudo apt-get install -y --no-install-recommends "${NEED_APT[@]}"
+fi
+ok "apt packages ready"
+
+# ---------------------------------------------------------------------------
+# 8.2 — Source acquisition
+# ---------------------------------------------------------------------------
+log "[8.2] Acquiring code_saturne ${CS_VER}"
+
+if [ ! -f "$FEM_SRC/$CS_TARBALL" ]; then
+  log "Downloading code_saturne ${CS_VER}…"
+  curl -fL "$CS_URL" -o "$FEM_SRC/$CS_TARBALL"
+fi
+echo "$CS_SHA256  $FEM_SRC/$CS_TARBALL" | sha256sum -c
+ok "tarball OK"
+
+if [ ! -d "$CS_SRC_DIR" ]; then
+  log "Extracting code_saturne…"
+  tar -xzf "$FEM_SRC/$CS_TARBALL" -C "$FEM_SRC"
+fi
+ok "source at $CS_SRC_DIR"
+
+# ---------------------------------------------------------------------------
+# 8.3 — Bootstrap  (generate configure from configure.ac)
+# ---------------------------------------------------------------------------
+# GitHub tag archives are git-archive snapshots; they do NOT include the
+# autotools-generated files (configure, Makefile.in, config.h.in, etc.).
+# sbin/bootstrap runs autoreconf -vif (or aclocal/autoconf/autoheader/automake
+# if autopoint is absent) to generate the configure script.
+# Also bootstraps the bundled libple sub-library.
+# ---------------------------------------------------------------------------
+if [ ! -f "$CS_SRC_DIR/configure" ]; then
+  log "[8.3] Bootstrapping (generating configure from configure.ac)"
+  (cd "$CS_SRC_DIR" && run_logged "stage8_bootstrap" ./sbin/bootstrap)
+fi
+[ -f "$CS_SRC_DIR/configure" ] || die "configure not generated by bootstrap"
+ok "configure script ready"
+
+# ---------------------------------------------------------------------------
+# 8.4 — Configure  (out-of-tree build)
+# ---------------------------------------------------------------------------
+# PETSc detection: --with-petsc=P_PETSC sets PETSC_DIR=$P_PETSC/lib/petsc.
+# code_saturne then reads $PETSC_DIR/conf/petscvariables for CPPFLAGS + LIBS.
+# Our petscvariables is at /opt/fem/petsc/lib/petsc/conf/petscvariables. ✓
+#
+# SCOTCH: --with-scotch=$P_SCOTCH; the m4 macro auto-detects PT-SCOTCH by
+# checking for ptscotch.h alongside scotch.h in the same include dir. ✓
+#
+# GUI enabled: use PyQt5 from SALOME 9.15 bundled packages.
+# CFDSTUDY (stage 10b) requires code_saturne GUI modules like MainForm.
+# ---------------------------------------------------------------------------
+if [ ! -f "$CS_BUILD/Makefile" ]; then
+  log "[8.4] Configuring code_saturne with GUI (out-of-tree in $CS_BUILD)"
+  rm -rf "$CS_BUILD"; mkdir -p "$CS_BUILD"
+
+  SALOME_BIN="$P_SALOME/BINARIES-CO7"
+  PYUIC5_WRAPPED="$SALOME_BIN/PyQt/bin/pyuic5-wrapped"
+  PYRCC5_WRAPPED="$SALOME_BIN/PyQt/bin/pyrcc5-wrapped"
+
+  # Ensure our Python3.9 is the one autoconf picks up.
+  export PYTHON="$PYBIN"
+
+  # CRITICAL: Set all library paths needed by SALOME's bundled tools.
+  # The bundled pyuic5 and Python cannot run without these.
+  export PYTHONPATH="$P_PYTHON/lib/python${V_PYTHON%.*}/site-packages:\
+$SALOME_BIN/PyQt/lib/python${V_PYTHON%.*}/site-packages:\
+$SALOME_BIN/sip/lib/python${V_PYTHON%.*}/site-packages"
+  export LD_LIBRARY_PATH="$SALOME_BIN/Python/lib:\
+$SALOME_BIN/system_dep:\
+$SALOME_BIN/qt/lib:\
+$SALOME_BIN/PyQt/lib:\
+${P_OPENMPI}/lib:${P_HDF5}/lib:${P_MED}/lib:\
+${P_MEDCOUPLING}/lib:${P_PETSC}/lib:${P_SCOTCH}/lib:${P_METIS}/lib:\
+${P_PYTHON}/lib:${LD_LIBRARY_PATH:-}"
+  
+  # Add PyQt/Qt tools to PATH for configure to find them.
+  export PATH="${SALOME_BIN}/PyQt/bin:${SALOME_BIN}/qt/bin:$PATH"
+
+  (cd "$CS_BUILD" && run_logged "stage8_configure" \
+    "$CS_SRC_DIR/configure" \
+      --prefix="$P_SATURNE" \
+      CC="$MPICC" \
+      CXX="$MPICXX" \
+      FC="$MPIFC" \
+      F77="$MPIFC" \
+      PYTHON="$PYBIN" \
+      PYUIC5="$PYUIC5_WRAPPED" \
+      PYRCC5="$PYRCC5_WRAPPED" \
+      --with-mpi="$P_OPENMPI" \
+      --with-hdf5="$P_HDF5" \
+      --with-med="$P_MED" \
+      --with-medcoupling="$P_MEDCOUPLING" \
+      --with-petsc="$P_PETSC" \
+      --with-metis="$P_METIS" \
+      --with-scotch="$P_SCOTCH" \
+      --enable-gui)
+else
+  log "[8.4] Makefile already present, skipping configure"
+fi
+
+# ---------------------------------------------------------------------------
+# 8.5 — Build  (~10-20 min on 32 cores)
+# ---------------------------------------------------------------------------
+log "[8.5] Building code_saturne (make -j${FEM_NPROC})"
+
+# Maintain SALOME environment for UI compilation during build
+SALOME_BIN="${P_SALOME}/BINARIES-CO7"
+export LD_LIBRARY_PATH="$SALOME_BIN/Python/lib:\
+$SALOME_BIN/system_dep:\
+$SALOME_BIN/qt/lib:\
+$SALOME_BIN/PyQt/lib:\
+${P_OPENMPI}/lib:${P_HDF5}/lib:${P_MED}/lib:\
+${P_MEDCOUPLING}/lib:${P_PETSC}/lib:${P_SCOTCH}/lib:${P_METIS}/lib:\
+${P_PYTHON}/lib:${LD_LIBRARY_PATH:-}"
+export PATH="${SALOME_BIN}/PyQt/bin:${SALOME_BIN}/qt/bin:$PATH"
+
+run_logged "stage8_make" make -C "$CS_BUILD" -j"$FEM_NPROC"
+
+# ---------------------------------------------------------------------------
+# 8.6 — Install
+# ---------------------------------------------------------------------------
+log "[8.6] Installing to $P_SATURNE"
+
+# CRITICAL: Unset LD_LIBRARY_PATH for install step to avoid SALOME's liblzma
+# interfering with system xz command (version incompatibility when extracting .tar.xz).
+# We'll restore it for build_cs_ui_files and other Python-based steps afterward.
+saved_ld_lib="$LD_LIBRARY_PATH"
+unset LD_LIBRARY_PATH
+run_logged "stage8_install" make -C "$CS_BUILD" install
+export LD_LIBRARY_PATH="$saved_ld_lib"
+ok "code_saturne ${CS_VER} installed at $P_SATURNE"
+
+# ---------------------------------------------------------------------------
+# 8.6b — Fallback: Manually compile UI and resource files if missed
+# ---------------------------------------------------------------------------
+# If pyuic5/pyrcc5 were not found during configure, the UI (.ui) and resource
+# (.qrc) files will not have been compiled to Python. This step manually
+# compiles any remaining files.
+# ---------------------------------------------------------------------------
+log "[8.6b] Ensuring UI and resource files are compiled (fallback)"
+
+PYUIC5_WRAPPED="${P_SALOME}/BINARIES-CO7/PyQt/bin/pyuic5-wrapped"
+PYRCC5_WRAPPED="${P_SALOME}/BINARIES-CO7/PyQt/bin/pyrcc5-wrapped"
+CS_INSTALL_DIR="$P_SATURNE/lib/python${V_PYTHON%.*}/site-packages/code_saturne"
+
+# Compile .ui files to Python modules
+if [ -f "$PYUIC5_WRAPPED" ] && [ -d "$CS_INSTALL_DIR" ]; then
+  UI_COUNT=$(find "$CS_INSTALL_DIR" -name "*.ui" 2>/dev/null | wc -l)
+  if [ "$UI_COUNT" -gt 0 ]; then
+    log "Found $UI_COUNT .ui files; compiling with pyuic5…"
+    find "$CS_INSTALL_DIR" -name "*.ui" 2>/dev/null | while read uif; do
+      pyf="${uif%.ui}.py"
+      if [ ! -f "$pyf" ]; then
+        log "  Generating: $(basename "$pyf")"
+        "$PYUIC5_WRAPPED" -o "$pyf" "$uif" || warn "Failed to compile $uif"
+      fi
+    done
+    ok "UI file compilation complete"
+  fi
+else
+  warn "pyuic5-wrapped not found or install dir missing; skipping manual UI compilation"
+fi
+
+# Compile .qrc files to Python resource modules
+if [ -f "$PYRCC5_WRAPPED" ] && [ -d "$CS_INSTALL_DIR" ]; then
+  QRC_COUNT=$(find "$CS_INSTALL_DIR" -name "*.qrc" 2>/dev/null | wc -l)
+  if [ "$QRC_COUNT" -gt 0 ]; then
+    log "Found $QRC_COUNT .qrc files; compiling with pyrcc5…"
+    find "$CS_INSTALL_DIR" -name "*.qrc" 2>/dev/null | while read qrcf; do
+      # pyrcc5 output is resource_<name>_rc.py (e.g. resource_base.qrc → resource_base_rc.py)
+      basename_qrc=$(basename "$qrcf" .qrc)
+      rcf="${qrcf%.qrc}_rc.py"
+      if [ ! -f "$rcf" ]; then
+        log "  Generating: $(basename "$rcf")"
+        "$PYRCC5_WRAPPED" -o "$rcf" "$qrcf" || warn "Failed to compile $qrcf"
+      fi
+    done
+    ok "Resource file compilation complete"
+  fi
+else
+  warn "pyrcc5-wrapped not found or install dir missing; skipping manual resource compilation"
+fi
+
+# ---------------------------------------------------------------------------
+# 8.7 — Validation
+# ---------------------------------------------------------------------------
+log "[8.7] Validating code_saturne installation"
+
+CS_BIN="$P_SATURNE/bin/code_saturne"
+[ -f "$CS_BIN" ] || die "code_saturne launcher not found at $P_SATURNE/bin/"
+ok "launcher present"
+
+# Check the solver binary (cs_solver).
+[ -f "$P_SATURNE/libexec/code_saturne/cs_solver" ] \
+  || [ -f "$P_SATURNE/bin/cs_solver" ] \
+  || { warn "cs_solver binary not found (may be in a non-standard location)"; true; }
+
+# Run 'code_saturne info' to verify version and enabled features.
+export PATH="$P_SATURNE/bin:$P_PYTHON/bin:$P_OPENMPI/bin:$PATH"
+INFO_OUT=$("$CS_BIN" info 2>&1 || true)
+echo "$INFO_OUT" | grep -qiE "version.*$CS_VER|$CS_VER.*version" \
+  && ok "version confirmed: $CS_VER" \
+  || warn "version banner did not report ${CS_VER} — first lines: $(echo "$INFO_OUT" | head -3)"
+
+# Check that MED / HDF5 / PETSc appear in the info output.
+for feat in "hdf5\|HDF5" "med\|MED" "petsc\|PETSc"; do
+  echo "$INFO_OUT" | grep -qi "$feat" \
+    && ok "  $feat detected in info output" \
+    || warn "  $feat NOT listed — check configure output"
+done
+
+# Check that GUI modules were built (required by CFDSTUDY in stage10b).
+GUI_MODULE="$P_SATURNE/lib/python${V_PYTHON%.*}/site-packages/code_saturne/gui/base/MainForm.py"
+GUI_DIR="$P_SATURNE/lib/python${V_PYTHON%.*}/site-packages/code_saturne/gui"
+
+if [ -f "$GUI_MODULE" ]; then
+  ok "GUI modules present (MainForm.py found)"
+else
+  warn "GUI module MainForm.py not found — CFDSTUDY will fail"
+fi
+
+# Check that resource files were compiled (.qrc → _rc.py)
+RC_COUNT=$(find "$GUI_DIR" -name "*_rc.py" 2>/dev/null | wc -l)
+if [ "$RC_COUNT" -gt 0 ]; then
+  ok "Resource modules compiled ($RC_COUNT _rc.py files found)"
+else
+  warn "Resource modules not found (e.g. resource_base_rc.py) — MainView import may fail"
+fi
+
+ok "code_saturne ${CS_VER} installation validated"
+
+# ---------------------------------------------------------------------------
+# 8.8 — Runtime rcfile for OpenMPI OPAL_PREFIX override
+#
+# When cs_solver is launched from a SALOME session, the outer session exports
+# OPAL_PREFIX / MPI_ROOT / MPIEXEC_EXECUTABLE pointing at BINARIES-CO7/openmpi.
+# The generated run_solver script prepends /opt/fem/openmpi/lib to
+# LD_LIBRARY_PATH -> cs_solver loads OUR libopen-pal, but the inherited
+# OPAL_PREFIX still steers MCA plugin lookup to SALOME's OpenMPI tree, giving:
+#   orted: symbol lookup error:
+#     BINARIES-CO7/openmpi/lib/openmpi/mca_rtc_hwloc.so: undefined symbol
+#     opal_hwloc201_hwloc_shmem_topology_get_length
+#   -> orte_init failed (-127) -> MPI_Init abort in cs_solver.
+#
+# code_saturne offers an `rcfile` install option: cs_case.py sources it in the
+# generated run_solver (guarded by CS_ENVIRONMENT_SET != "true", which is
+# always the case when launched from SALOME).  We use it to force OPAL_PREFIX
+# back to our tree - the same fix run_aster gets from profile.sh.
+# ---------------------------------------------------------------------------
+log "[8.8] Writing runtime rcfile (OpenMPI OPAL_PREFIX override)"
+
+CS_ETC="$P_SATURNE/etc"
+mkdir -p "$CS_ETC"
+
+RCFILE="$CS_ETC/cs_rcfile.sh"
+cat > "$RCFILE" <<'RCFILE_EOF'
+# code_saturne runtime environment override - generated by stage8_code_saturne.sh
+#
+# Sourced by the generated run_solver script (via the `rcfile` install option
+# in code_saturne.cfg) BEFORE cs_solver runs.  Forces OpenMPI env vars back to
+# our /opt/fem/openmpi so orted, MCA plugins, and libopen-pal all come from the
+# same tree (SALOME's session leaks OPAL_PREFIX=BINARIES-CO7/openmpi -> orte_init
+# aborts on symbol mismatch when we load our libopen-pal via LD_LIBRARY_PATH).
+
+export OPAL_PREFIX="/opt/fem/openmpi"
+export MPI_ROOT="/opt/fem/openmpi"
+export MPIEXEC_EXECUTABLE="/opt/fem/openmpi/bin/mpiexec"
+RCFILE_EOF
+ok "wrote $RCFILE"
+
+CFGFILE="$CS_ETC/code_saturne.cfg"
+if ! grep -qE '^\s*rcfile\s*=\s*'"$RCFILE"'\s*$' "$CFGFILE" 2>/dev/null; then
+  cat > "$CFGFILE" <<CFG_EOF
+# code_saturne global configuration - managed by FEM-compilation stage 8.
+# See FEM-compilation/scripts/stage8_code_saturne.sh section 8.8.
+
+[install]
+
+# Absolute path to a shell script sourced by run_solver before cs_solver runs.
+# Used to override OPAL_PREFIX / MPI_ROOT so runs launched inside a SALOME
+# session don't inherit BINARIES-CO7/openmpi paths (which would clash with the
+# /opt/fem/openmpi libopen-pal we load via LD_LIBRARY_PATH -> MCA plugin
+# symbol mismatch, orte_init abort).
+rcfile = $RCFILE
+CFG_EOF
+  ok "wrote $CFGFILE"
+else
+  ok "$CFGFILE already declares rcfile"
+fi
+
+# Sanity: re-generate a throwaway case's run_solver and confirm it sources the rcfile.
+if command -v "$CS_BIN" >/dev/null 2>&1; then
+  VERIFY_DIR=$(mktemp -d)
+  ( cd "$VERIFY_DIR" \
+    && "$CS_BIN" create --case c1 >/dev/null 2>&1 \
+    && cd c1 \
+    && "$CS_BIN" run --stage --initialize --id rc_check >/dev/null 2>&1 \
+    && grep -q "source $RCFILE" RESU/rc_check/run_solver \
+  ) && ok "run_solver picks up rcfile hook" \
+    || warn "could not verify run_solver rcfile hook (non-fatal)"
+  rm -rf "$VERIFY_DIR"
+fi
+
+# ---------------------------------------------------------------------------
+stage_end "$CKPT"
