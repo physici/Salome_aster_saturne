@@ -12,6 +12,15 @@ The code is mostly created by Claude Opus 4.8. It worked on my system which was 
 freshly created Ubuntu 26.04 WSL distro.
 
 ---
+## Troubleshooting
+Compilation usually worked without issues according to the scripts. Errors appear during execution 
+of Salome. When I encounter an Claude Opus 4.8 is usually able to solve the issue.
+
+It mostly concerned:
+- mpi versions (Salome native vs. newly build) and library injections
+- aster study not saving correctly / GUIs not being populated
+
+All things should be patched by the scripts, but I made have missed some. Just ask Claude...
 
 ## Key files
 
