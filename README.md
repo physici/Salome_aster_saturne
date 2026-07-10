@@ -8,6 +8,9 @@ The target is a self-consistent numerical stack (OpenMPI, MUMPS, PETSc, METIS/
 ParMETIS/SCOTCH, HDF5/MED/MEDCoupling, TFEL/MGIS) installed to `/opt/fem`, with
 the AsterStudy and CFDSTUDY GUI modules integrated into a stock SALOME binary bundle.
 
+The code is mostly created by Claude Opus 4.8. It worked on my system which was a
+freshly created Ubuntu 26.04 WSL distro.
+
 ---
 
 ## Key files
