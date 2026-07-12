@@ -35,7 +35,7 @@
 #   This Stage 10 script focuses on AsterStudy/asrun glue; CFDSTUDY wiring is
 #   handled in Stage 10b.
 # ─────────────────────────────────────────────────────────────────────────────
-# Deps: stage7_codeaster, stage8_code_saturne, stage9_salome
+# Deps: stage7_codeaster, stage8_salome, stage9_code_saturne
 # =============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +44,7 @@ source "$SCRIPT_DIR/env.sh"
 CKPT="stage10_salome_glue"
 ckpt_done "$CKPT" && { ok "already done: $CKPT"; exit 0; }
 
-for dep in stage7_codeaster stage8_code_saturne stage9_salome; do
+for dep in stage7_codeaster stage8_salome stage9_code_saturne; do
   ckpt_done "$dep" || die "prerequisite not done: $dep"
 done
 
@@ -59,7 +59,17 @@ CA_RUNASTER="$CA_INSTALL/bin/run_aster"
 [ -f "$CA_RUNASTER" ]    || die "code_aster run_aster not found at $CA_RUNASTER"
 [ -f "$P_SATURNE/bin/code_saturne" ] || die "code_saturne launcher not found"
 
-SIF="/mnt/c/opt/CodeAster/SalomeMeca2024_custom.sif"
+SIF_NAME="salome_meca-lgpl-2024.1.0-1-20240327-scibian-11.sif"
+SIF="$FEM_SRC/$SIF_NAME"
+# If not already downloaded, fetch it now (5.2 GB; -c resumes partial downloads).
+if [ ! -f "$SIF" ]; then
+  log "Downloading SALOME-MECA 2024.1.0 SIF (~5.2 GB) …"
+  wget -c \
+    -O "$SIF" \
+    "https://code-aster.org/FICHIERS/singularity/salome_meca-lgpl-2024.1.0-1-20240327-scibian-11.sif" \
+    || die "SIF download failed"
+  ok "SIF downloaded to $SIF"
+fi
 [ -f "$SIF" ] || die "Container SIF not found at $SIF (needed to extract AsterStudy)"
 
 ASTERSTUDY_DEST="$SALOME_BIN/ASTERSTUDY"
@@ -75,7 +85,7 @@ log "[10.1] Installing AsterStudy module from container"
 if [ ! -d "$ASTERSTUDY_DEST/lib" ]; then
   log "Extracting ASTERSTUDY_202410 from container SIF…"
   TMP_AS="/tmp/asterstudy_extract_$$"
-  unsquashfs -o 40960 -f -d "$TMP_AS" "$SIF" \
+  unsquashfs -o 57344 -f -d "$TMP_AS" "$SIF" \
     "${ASTERSTUDY_SRC}/bin" \
     "${ASTERSTUDY_SRC}/lib" \
     "${ASTERSTUDY_SRC}/share" \
@@ -626,7 +636,7 @@ ASRUN_SRC="opt/public/20240327/gcc-openblas-ompi/asrun-2023.0.0"
 if [ ! -d "$ASRUN_DEST/lib/python3.9/site-packages/asrun" ]; then
   log "Extracting asrun-2023.0.0 from container SIF…"
   TMP_AR="/tmp/asrun_extract_$$"
-  unsquashfs -o 40960 -f -d "$TMP_AR" "$SIF" "$ASRUN_SRC" 2>/dev/null
+  unsquashfs -o 57344 -f -d "$TMP_AR" "$SIF" "$ASRUN_SRC" 2>/dev/null
   rm -rf "$ASRUN_DEST"
   mkdir -p "$(dirname "$ASRUN_DEST")"
   cp -a "$TMP_AR/$ASRUN_SRC" "$ASRUN_DEST"
@@ -797,47 +807,27 @@ ok "extra.env.d/40_asterstudy.py written"
 # ---------------------------------------------------------------------------
 log "[10.3] Validating integration (headless)"
 
-# Source SALOME's env_launch.sh to pick up the variables the launcher sets,
-# then verify our additions are visible.
-# (env_launch.sh is the shell counterpart; it exports the same vars as the
-#  Python launcher. For headless testing we use the shell env as a proxy.)
-export_test=$(bash -c "
-  source '$P_SALOME/env_launch.sh' 2>/dev/null || true
-  echo ASTERSTUDY_ROOT_DIR=\${ASTERSTUDY_ROOT_DIR:-MISSING}
-  echo ASTER_STABLE=\${ASTER_STABLE:-MISSING}
-  echo PATH_HAS_SATURNE=\$(echo \$PATH | tr : '\n' | grep -c code_saturne || echo 0)
-")
-log "env_launch.sh exports: $export_test"
+# Validate by checking files on disk — do NOT invoke SALOME's standalone
+# Python binary (it can't run outside the salome launcher: sourceless stdlib,
+# hardcoded /volatile/... prefix → always exits 127).
 
-# The Python launcher is the ground truth; check it directly.
-ASTERSTUDY_CHECK=$(python3 -c "
-import sys
-sys.path.insert(0, '$P_SALOME/BINARIES-CO7/KERNEL/bin/salome')
-# Quick check: the patch block should set ASTERSTUDY_ROOT_DIR
-import ast, re
-text = open('$SALOME_LAUNCHER').read()
-if 'ASTERSTUDY_ROOT_DIR' in text and '$ASTERSTUDY_DEST' in text:
-    print('OK: ASTERSTUDY_ROOT_DIR present in launcher')
-else:
-    print('WARN: ASTERSTUDY_ROOT_DIR not found in launcher')
-" 2>&1)
-log "$ASTERSTUDY_CHECK"
+# Check the extra.env.d hook was written and is syntactically valid Python.
+[ -f "$ASTER_HOOK" ] \
+  && ok "extra.env.d hook present: $ASTER_HOOK" \
+  || die "extra.env.d hook missing: $ASTER_HOOK"
+python3 -c "import ast; ast.parse(open('$ASTER_HOOK').read())" \
+  && ok "extra.env.d hook syntax OK" \
+  || warn "extra.env.d hook has Python syntax errors"
 
-# Import the asterstudy package from SALOME's Python.
-SALOME_PYTHON="$P_SALOME/BINARIES-CO7/Python/bin/python3"
-if [ -f "$SALOME_PYTHON" ]; then
-  log "Testing asterstudy import with SALOME's Python…"
-  IMPORT_TEST=$("$SALOME_PYTHON" -c "
+# Check AsterStudy Python package is importable with our Python 3.9
+# (same ABI as SALOME's Python 3.9 — this is the real runtime test).
+IMPORT_TEST=$(/opt/fem/python39/bin/python3.9 -c "
 import sys
 sys.path.insert(0, '$ASTERSTUDY_DEST/lib/python3.9/site-packages')
 import asterstudy
-print('asterstudy version:', getattr(asterstudy, '__version__', 'unknown'))
 print('asterstudy import OK')
-" 2>&1)
-  echo "$IMPORT_TEST" | grep -q 'import OK' \
-    && ok "asterstudy import: OK" \
-    || warn "asterstudy import test: $IMPORT_TEST"
-fi
+" 2>&1) && ok "asterstudy importable: OK" \
+       || warn "asterstudy import via our python3.9: $IMPORT_TEST"
 
 # Confirm run_aster is found via ASTER_STABLE.
 [ -f "$CA_INSTALL/bin/run_aster" ] \

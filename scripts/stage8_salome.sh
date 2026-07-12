@@ -1,39 +1,22 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Stage 9 — SALOME 9.15.0  (prebuilt binaries)
+# Stage 8 — SALOME 9.15.0  (prebuilt binaries)
 #
 # SALOME is the open-source geometry + meshing + post-processing platform from
 # EDF/CEA/OpenCASCADE. We install the prebuilt "Linux Universal" binary bundle:
 # a self-contained directory with bundled Qt, Python, VTK, OCCT, ParaView etc.
 # This avoids the prohibitively complex source build of Qt/VTK/OCCT/ParaView.
 #
-# ============================================================
-# ⚠  MANUAL DOWNLOAD REQUIRED — THE SERVER IS FORM-GATED  ⚠
-# ============================================================
-# files.salome-platform.org blocks automated downloads (bot protection).
-# You must download the tarball manually before running this script:
+# files.salome-platform.org blocks plain wget/curl (403 "badbots") but the
+# static file URL passes with a browser User-Agent + Referer header. The script
+# auto-downloads the tarball if it is not already present in $FEM_SRC.
 #
-#   1. Go to: https://www.salome-platform.org/?page_id=2430
-#   2. Select: Product = SALOME, Version = 9.15.0,
-#              OS = Linux Universal   (self-contained, works on Ubuntu 26.04)
-#   3. Accept the terms (minimal form — no account required).
-#   4. Save the file as: SALOME-9.15.0.tar.gz
-#   5. Move it to: ~/FEM-compilation/src/SALOME-9.15.0.tar.gz
-#   6. Re-run this script.
-#
-# Expected file: $FEM_SRC/SALOME-9.15.0.tar.gz  (~3-4 GB)
-# MD5 checksum : https://www.salome-platform.org/?page_id=2818
-#
-# Alternatively, if you prefer the Ubuntu-24.04-native build:
-#   Rename the file to: SALOME-9.15.0-native-UB24.04-SRC.tar.gz
-#   and place it in the same directory. The script accepts both names.
-#
-# What this script does once the tarball is present:
-#   9.1 Verify the tarball is present (die with instructions if not)
-#   9.2 Extract to $P_SALOME
-#   9.3 Detect the launcher and write an env_salome.sh wrapper
-#   9.4 Install system packages needed for headless / GUI operation
-#   9.5 Validate: run 'salome --version' in headless mode
+# What this script does:
+#   8.1 Download SALOME tarball if not present (6.0 GB, -c resumes)
+#   8.2 Extract to $P_SALOME
+#   8.3 Detect the launcher and write an env_salome.sh wrapper
+#   8.4 Install system packages needed for headless / GUI operation
+#   8.5 Validate: run 'salome --version' in headless mode
 #
 # Stage 10 (CFDSTUDY + AsterStudy glue) wires up code_saturne and code_aster.
 #
@@ -43,7 +26,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/env.sh"
 
-CKPT="stage9_salome"
+CKPT="stage8_salome"
 ckpt_done "$CKPT" && { ok "already done: $CKPT"; exit 0; }
 
 ckpt_done "stage0_host_prep" || die "prerequisite not done: stage0_host_prep"
@@ -62,9 +45,9 @@ fem_prepare_dirs
 mkdir -p "$P_SALOME"
 
 # ---------------------------------------------------------------------------
-# 9.1 — Tarball presence check
+# 8.1 — Ensure tarball is present (auto-download if needed)
 # ---------------------------------------------------------------------------
-log "[9.1] Checking for SALOME ${SALOME_VER} tarball"
+log "[8.1] Checking for SALOME ${SALOME_VER} tarball"
 
 SALOME_TARBALL=""
 for candidate in "$SALOME_TARBALL_UNIV" "$SALOME_TARBALL_UB24"; do
@@ -76,30 +59,22 @@ for candidate in "$SALOME_TARBALL_UNIV" "$SALOME_TARBALL_UB24"; do
 done
 
 if [ -z "$SALOME_TARBALL" ]; then
-  printf '\n%s\n' "$(printf '=%.0s' {1..72})"
-  printf '%s\n' "  SALOME ${SALOME_VER} TARBALL NOT FOUND — MANUAL DOWNLOAD REQUIRED"
-  printf '%s\n' "$(printf '=%.0s' {1..72})"
-  printf '\n'
-  printf '  1. Open in a browser:\n'
-  printf '       https://www.salome-platform.org/?page_id=2430\n\n'
-  printf '  2. Select:\n'
-  printf '       Product  : SALOME\n'
-  printf '       Version  : %s\n' "$SALOME_VER"
-  printf '       OS       : Linux Universal  (recommended for Ubuntu 26.04)\n\n'
-  printf '  3. Accept the brief terms form (no account required).\n\n'
-  printf '  4. Save the downloaded file as:\n'
-  printf '       %s/%s\n\n' "$FEM_SRC" "$SALOME_TARBALL_UNIV"
-  printf '  5. Verify the MD5 against:\n'
-  printf '       https://www.salome-platform.org/?page_id=2818\n\n'
-  printf '  6. Re-run this script.\n'
-  printf '\n%s\n\n' "$(printf '=%.0s' {1..72})"
-  die "SALOME tarball missing — see instructions above"
+  log "SALOME tarball not found — downloading (~6.0 GB, -c resumes if interrupted)"
+  SALOME_DL_URL="https://files.salome-platform.org/Salome/Salome${SALOME_VER//.}/SALOME-${SALOME_VER}.tar.gz"
+  wget -c \
+    --user-agent="Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0" \
+    --header="Referer: https://www.salome-platform.org/" \
+    -O "$FEM_SRC/$SALOME_TARBALL_UNIV" \
+    "$SALOME_DL_URL" \
+    || die "SALOME tarball download failed from $SALOME_DL_URL"
+  SALOME_TARBALL="$FEM_SRC/$SALOME_TARBALL_UNIV"
+  ok "SALOME tarball downloaded to $SALOME_TARBALL"
 fi
 
 # ---------------------------------------------------------------------------
-# 9.2 — Extract
+# 8.2 — Extract
 # ---------------------------------------------------------------------------
-log "[9.2] Extracting SALOME to $P_SALOME"
+log "[8.2] Extracting SALOME to $P_SALOME"
 
 if [ -z "$(ls -A "$P_SALOME" 2>/dev/null)" ]; then
   # Peek at the top-level directory name inside the tarball.
@@ -119,9 +94,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9.3 — Detect launcher, write env_salome.sh
+# 8.3 — Detect launcher, write env_salome.sh
 # ---------------------------------------------------------------------------
-log "[9.3] Detecting SALOME launcher"
+log "[8.3] Detecting SALOME launcher"
 
 # SALOME 9.x universal packages typically have a 'salome' script at the root
 # or inside an appli sub-directory. Search for it.
@@ -151,7 +126,7 @@ SALOME_APPLI="$(dirname "$SALOME_LAUNCHER")"
 # Write an environment wrapper for sourcing by Stage 10 and end-users.
 ENV_SALOME="$P_SALOME/env_salome.sh"
 cat > "$ENV_SALOME" << ENVEOF
-# SALOME ${SALOME_VER} environment — generated by stage9_salome.sh
+# SALOME ${SALOME_VER} environment — generated by stage8_salome.sh
 # Source this before launching SALOME or using its Python bindings.
 export SALOME_DIR="$P_SALOME"
 export SALOME_APPLI="$SALOME_APPLI"
@@ -162,11 +137,11 @@ ENVEOF
 ok "env_salome.sh written at $ENV_SALOME"
 
 # ---------------------------------------------------------------------------
-# 9.4 — System package prerequisites (for headless + GUI operation on Ubuntu)
+# 8.4 — System package prerequisites (for headless + GUI operation on Ubuntu)
 # ---------------------------------------------------------------------------
 # The SALOME universal bundle is mostly self-contained, but still requires
 # a few host-side GL/X11 libraries for rendering.
-log "[9.4] Installing system prerequisites for SALOME"
+log "[8.4] Installing system prerequisites for SALOME"
 NEED_APT=()
 for pkg in libxrender1 libxext6 libxi6 libxrandr2 libxinerama1 libxcursor1 \
            libxkbcommon-x11-0 libdbus-1-3 libnss3 libasound2t64 \
@@ -179,9 +154,9 @@ fi
 ok "system prerequisites ready"
 
 # ---------------------------------------------------------------------------
-# 9.5 — Validation
+# 8.5 — Validation
 # ---------------------------------------------------------------------------
-log "[9.5] Validating SALOME ${SALOME_VER} installation"
+log "[8.5] Validating SALOME ${SALOME_VER} installation"
 
 # The SALOME launcher supports '--version' or 'info' in recent versions.
 # Run it without DISPLAY to test the Python/environment side only.

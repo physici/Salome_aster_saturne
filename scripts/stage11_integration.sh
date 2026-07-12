@@ -23,7 +23,7 @@ source "$SCRIPT_DIR/env.sh"
 CKPT="stage11_integration"
 ckpt_done "$CKPT" && { ok "already done: $CKPT"; exit 0; }
 
-for dep in stage7_codeaster stage8_code_saturne stage9_salome \
+for dep in stage7_codeaster stage8_salome stage9_code_saturne \
            stage10_salome_glue stage10b_cfdstudy; do
   ckpt_done "$dep" || die "prerequisite not done: $dep"
 done
@@ -126,19 +126,34 @@ export SALOME_DIR="\${FEM}/salome"
 # MPI
 export MPI_HOME="\${FEM}/openmpi"
 export OPAL_PREFIX="\${FEM}/openmpi"
+# Our OpenMPI uses internal PMIx; drop any leaked SALOME PMIx prefixes so they
+# don't clash with OPAL_PREFIX ("conflicting OPAL vs PMIx install" -> orte_init).
+unset PMIX_INSTALL_PREFIX PMIX_PREFIX
 # Misc
 export LC_NUMERIC=C      # code_aster requires C locale for decimal point
 
 # ---------------------------------------------------------------------------
 # Convenience aliases / functions
 # ---------------------------------------------------------------------------
+# --- Option 1 strict isolation: launch SALOME with its OWN bundled Python ---
+# SALOME's bundled Python is 3.9, the same as code_aster's /opt/fem/python39. A
+# shared PYTHONPATH/PYTHONHOME/LD_LIBRARY_PATH would make SALOME's interpreter
+# import the /opt/fem site-packages (numpy/medcoupling/petsc4py) on top of its
+# own bundled copies -> clashes. Launch SALOME in a scrubbed environment; its
+# launcher builds its complete self-contained env internally. Coupling to
+# code_aster/code_saturne is via ASTER_STABLE/CS_ROOT_DIR + subprocess, never a
+# shared Python path.
+_salome_clean_launch() {
+  ( unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH
+    export DISPLAY="\${DISPLAY:-:0}"
+    exec "\${SALOME_DIR}/salome" "\$@" )
+}
+# Shadow the 'salome' on PATH so an interactive 'salome' is always isolated.
+salome() { _salome_clean_launch "\$@"; }
 launch_salome() {
-  # Launch SALOME with WSLg display, falling back to X11 if DISPLAY is set.
   # AsterStudy (code_aster) and CFDSTUDY (code_saturne) are pre-loaded.
-  export DISPLAY="\${DISPLAY:-:0}"
-  echo "Starting SALOME \${SALOME_DIR##*/}..."
-  echo "  Modules: \$(grep SALOME_MODULES \${SALOME_DIR}/salome | grep setVariable | head -1 | grep -o '"[^"]*"' | head -1)"
-  exec "\${SALOME_DIR}/salome" "\$@"
+  echo "Starting SALOME \${SALOME_DIR##*/} (isolated Python env)..."
+  _salome_clean_launch "\$@"
 }
 
 echo "FEM/CFD stack activated:"

@@ -33,7 +33,7 @@
 #   It appends CFDSTUDY to SALOME_MODULES, sets CS_ROOT_DIR, CFDSTUDY_ROOT_DIR,
 #   and adds CFDSTUDY's lib/bin/pythonpath to the SALOME session environment.
 #
-# Deps: stage8_code_saturne, stage9_salome, stage10_salome_glue
+# Deps: stage8_salome, stage9_code_saturne, stage10_salome_glue
 # =============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,7 +42,7 @@ source "$SCRIPT_DIR/env.sh"
 CKPT="stage10b_cfdstudy"
 ckpt_done "$CKPT" && { ok "already done: $CKPT"; exit 0; }
 
-for dep in stage8_code_saturne stage9_salome stage10_salome_glue; do
+for dep in stage8_salome stage9_code_saturne stage10_salome_glue; do
   ckpt_done "$dep" || die "prerequisite not done: $dep"
 done
 
@@ -62,8 +62,33 @@ CFDSTUDY_SRC_DIR="$FEM_SRC/salome_cfd_extensions-master"
 CFDSTUDY_BUILD="$FEM_BUILD/cfdstudy"
 
 SALOME_BIN="$P_SALOME/BINARIES-CO7"
+# omniidl interpreter fix. The generated CFDSTUDY Makefiles invoke omniidl BOTH
+# ways:
+#   * `$(PYTHON) $(OMNIIDL) …`  (IDL → C++/py build rules) — requires omniidl to
+#     be a valid *Python* script; a /bin/sh wrapper is parsed by python3.9 and
+#     dies with "SyntaxError: invalid syntax" on its first `export …` line.
+#   * `$(OMNIIDL) …`            (install rule) — a direct call that relies on the
+#     script's shebang.
+# The stock script's only real problem is its shebang (`#!/usr/bin/env python3` →
+# system Python 3.14, which cannot load the cpython-39 `_omniidl.so`). So keep it
+# a Python script and rewrite ONLY the shebang to our Python 3.9 — that satisfies
+# BOTH invocation styles. The omniidl modules + CORBA libs are provided via
+# PYTHONPATH/LD_LIBRARY_PATH exported further below. (An earlier revision wrapped
+# omniidl in /bin/sh, which broke the `$(PYTHON) $(OMNIIDL)` build rule.)
 OMNIIDL="$SALOME_BIN/omniORB/bin/omniidl"
-SALOME_PYTHON="$SALOME_BIN/Python/bin/python3"
+# Restore the pristine script first if a previous run left a shell wrapper behind.
+if [ -f "${OMNIIDL}.orig.py" ] && head -1 "$OMNIIDL" | grep -q '^#!/bin/sh'; then
+  cp -f "${OMNIIDL}.orig.py" "$OMNIIDL"
+fi
+if ! head -1 "$OMNIIDL" | grep -q "python${V_PYTHON%.*}"; then
+  # Save the pristine original once, then point the shebang at our Python 3.9.
+  cp -n "$OMNIIDL" "${OMNIIDL}.orig.py" 2>/dev/null || true
+  sed -i "1s|^#!.*|#!$P_PYTHON/bin/python${V_PYTHON%.*}|" "$OMNIIDL"
+  chmod +x "$OMNIIDL"
+fi
+# Use our Python 3.9 (not SALOME's standalone binary which can't run outside the
+# salome launcher — sourceless stdlib, hardcoded /volatile/... prefix).
+SALOME_PYTHON="$P_PYTHON/bin/python${V_PYTHON%.*}"
 KERNEL_ROOT="$SALOME_BIN/KERNEL"
 GUI_ROOT="$SALOME_BIN/GUI"
 
@@ -97,12 +122,18 @@ export KERNEL_ROOT_DIR="$KERNEL_ROOT"
 export GUI_ROOT_DIR="$GUI_ROOT"
 export OMNIIDL="$OMNIIDL"
 export SALOMEENVCMD=true   # we pre-set all paths; no SALOME env sourcing needed
-export PYTHONHOME="$SALOME_BIN/Python"
-export PATH="$SALOME_BIN/omniORB/bin:$SALOME_BIN/Python/bin:$SALOME_BIN/qt/bin:$SALOME_BIN/PyQt/bin:$KERNEL_ROOT/bin/salome:$PATH"
+# Do NOT set PYTHONHOME — our Python 3.9 altinstall finds its own stdlib at its
+# prefix. Setting PYTHONHOME to SALOME's Python dir causes our python3.9 to
+# look for stdlib in the wrong place and fail the configure version check.
+unset PYTHONHOME
+export PATH="$SALOME_BIN/omniORB/bin:$P_PYTHON/bin:$SALOME_BIN/qt/bin:$SALOME_BIN/PyQt/bin:$KERNEL_ROOT/bin/salome:$PATH"
 # system_dep: CentOS-7 compat shim (libicui18n.so.50 etc.) needed by Qt binaries
 # qt/lib: libQt5Core.so.5 etc.  Python/lib: libpython3.9.so  omniORB/lib: CORBA
+# NOTE: system_dep is intentionally EXCLUDED from the global LD_LIBRARY_PATH here.
+# It contains an old CentOS-7 libcrypt.so.1 (XCRYPT_2.0) that breaks host tools
+# like perl (used by autoconf/automake during bootstrap and configure). We add it
+# only where Qt tools (lrelease, pyuic5, etc.) are called — not for build tools.
 export LD_LIBRARY_PATH="\
-$SALOME_BIN/system_dep:\
 $SALOME_BIN/omniORB/lib:\
 $SALOME_BIN/PyQt/lib:\
 $SALOME_BIN/qt/lib:\
@@ -151,7 +182,10 @@ if [ ! -f "$CFDSTUDY_BUILD/Makefile" ]; then
   log "[10b.3] Configuring CFDSTUDY"
   rm -rf "$CFDSTUDY_BUILD"; mkdir -p "$CFDSTUDY_BUILD"
 
-  (cd "$CFDSTUDY_BUILD" && run_logged "stage10b_configure" \
+  # Add system_dep only for configure/make where SALOME's Qt tools (lrelease)
+  # are invoked — not during bootstrap (perl/autoconf breaks with old libcrypt).
+  (cd "$CFDSTUDY_BUILD" && LD_LIBRARY_PATH="$SALOME_BIN/system_dep:${LD_LIBRARY_PATH}" \
+    run_logged "stage10b_configure" \
     "$CFDSTUDY_SRC_DIR/configure" \
       CC=gcc-11 \
       CXX=g++-11 \
@@ -182,13 +216,15 @@ fi
 # 10b.4 - Build
 # ---------------------------------------------------------------------------
 log "[10b.4] Building CFDSTUDY"
-run_logged "stage10b_make" make -C "$CFDSTUDY_BUILD" -j"$FEM_NPROC"
+LD_LIBRARY_PATH="$SALOME_BIN/system_dep:${LD_LIBRARY_PATH}" \
+  run_logged "stage10b_make" make -C "$CFDSTUDY_BUILD" -j"$FEM_NPROC"
 
 # ---------------------------------------------------------------------------
 # 10b.5 - Install
 # ---------------------------------------------------------------------------
 log "[10b.5] Installing CFDSTUDY to $P_CFDSTUDY"
-run_logged "stage10b_install" make -C "$CFDSTUDY_BUILD" install
+LD_LIBRARY_PATH="$SALOME_BIN/system_dep:${LD_LIBRARY_PATH}" \
+  run_logged "stage10b_install" make -C "$CFDSTUDY_BUILD" install
 ok "CFDSTUDY installed at $P_CFDSTUDY"
 
 # ---------------------------------------------------------------------------

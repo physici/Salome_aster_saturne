@@ -173,6 +173,22 @@ CONFIG_ARGS=(
 
 CONFIGURED_STAMP="$PSRC/$PETSC_ARCH_NAME/lib/petsc/conf/petscvariables"
 
+# --- 5.2a stale-build-tree guard (install prefix wiped after configure) ------
+# `--download-hypre` (and ml/superlu) install their headers+libs into the
+# INSTALL PREFIX ($P_PETSC), NOT into the source arch tree. The build then
+# references -I$P_PETSC/include for e.g. HYPRE_config.h. If /opt/fem was wiped
+# to "start from scratch" but this configured source tree survived, configure
+# would be skipped (stamp present) and `make all` dies with:
+#   petschypre.h: fatal error: HYPRE_config.h: No such file or directory
+# Detect that mismatch (stamp present, but prefix's downloaded headers gone) and
+# nuke the arch tree so 5.2 re-runs a full, self-consistent configure.
+if [ -f "$CONFIGURED_STAMP" ] && [ ! -f "$P_PETSC/include/HYPRE_config.h" ]; then
+  warn "stale PETSc build tree: configured for $P_PETSC but its downloaded" \
+       "packages (HYPRE_config.h) are missing — prefix was wiped after configure."
+  log "removing $PSRC/$PETSC_ARCH_NAME to force a clean reconfigure"
+  rm -rf "${PSRC:?}/$PETSC_ARCH_NAME"
+fi
+
 # --- 5.2 configure (idempotent: skip the long re-download if already done) ---
 if [ ! -f "$CONFIGURED_STAMP" ]; then
   log "Stage 5.2 — configuring PETSc (downloads hypre/superlu/ml/slepc/arpack/hpddm/sowing)"

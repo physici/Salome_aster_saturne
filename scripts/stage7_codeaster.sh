@@ -124,6 +124,11 @@ export LD_LIBRARY_PATH="$P_OPENMPI/lib:\${LD_LIBRARY_PATH:-}"
 export OPAL_PREFIX="$P_OPENMPI"
 export MPI_ROOT="$P_OPENMPI"
 export MPIEXEC_EXECUTABLE="$P_OPENMPI/bin/mpiexec"
+# Our OpenMPI is built --with-pmix=internal. SALOME's session also leaks
+# PMIX_INSTALL_PREFIX/PMIX_PREFIX=BINARIES-CO7/openmpi; with OPAL_PREFIX pointing
+# at our tree that mismatch triggers "conflicting OPAL vs PMIx install" and
+# orte_init aborts (-127). Unset them so OMPI uses its internal PMIx copy.
+unset PMIX_INSTALL_PREFIX PMIX_PREFIX
 
 # Python 3.9 (altinstall)
 export PYPATH_PYTHON="$P_PYTHON/lib/python${V_PYTHON%.*}/site-packages"
@@ -211,16 +216,6 @@ log "[7.4] Running waf configure"
 cd "$P_CODEASTER/src"
 chmod +x waf waf.engine 2>/dev/null || true
 
-# Patch the waf embedded TaskGen.py to use utf-8 instead of latin-1 as
-# default template encoding. code_aster's i18n/ files contain UTF-8
-# characters (em dash etc.) that latin-1 can't encode.  The extracted waf
-# dir only gets recreated if deleted, so this patch survives a resume.
-WAF_TASKGEN="$P_CODEASTER/src/.waf3-2.1.5-e05d3388809c7968cf02caa6d6ef7912/waflib/TaskGen.py"
-if [ -f "$WAF_TASKGEN" ] && grep -q "latin-1" "$WAF_TASKGEN"; then
-  log "patching waf TaskGen.py: latin-1 → utf-8 for template encoding"
-  sed -i "s/getattr(self.generator,'encoding','latin-1')/getattr(self.generator,'encoding','utf-8')/g" "$WAF_TASKGEN"
-fi
-
 # Source the WAFBUILD_ENV so all INCLUDES_*/LIBPATH_*/PYPATH_* are in env.
 source "$WAF_ENV"
 
@@ -259,12 +254,42 @@ run_logged "stage7_waf_configure" \
     --parmetis-libs="parmetis" \
     --hdf5-libs="hdf5"
 
+# Patch the waf embedded TaskGen.py to use utf-8 instead of latin-1 as
+# default template encoding. code_aster's i18n/ files contain UTF-8
+# characters (em dash etc.) that latin-1 can't encode.
+# IMPORTANT: must run AFTER waf configure, which is what extracts the
+# embedded .waf3-2.1.5-... directory in the first place.
+WAF_TASKGEN="$P_CODEASTER/src/.waf3-2.1.5-e05d3388809c7968cf02caa6d6ef7912/waflib/TaskGen.py"
+if [ -f "$WAF_TASKGEN" ] && grep -q "latin-1" "$WAF_TASKGEN"; then
+  log "patching waf TaskGen.py: latin-1 → utf-8 for template encoding"
+  sed -i "s/getattr(self.generator,'encoding','latin-1')/getattr(self.generator,'encoding','utf-8')/g" "$WAF_TASKGEN"
+  ok "TaskGen.py patched"
+else
+  [ -f "$WAF_TASKGEN" ] && ok "TaskGen.py already patched" || die "WAF_TASKGEN not found after configure: $WAF_TASKGEN"
+fi
+
 # ---------------------------------------------------------------------------
 # 7.5 — waf build  (long: ~60-90 min on 32 cores)
 # ---------------------------------------------------------------------------
 log "[7.5] Running waf build (this will take a long time…)"
 run_logged "stage7_waf_build" \
   ./waf build --jobs="$FEM_NPROC"
+
+# ---------------------------------------------------------------------------
+# 7.5b — Pre-install execstack fix (build tree)
+# ---------------------------------------------------------------------------
+# Fortran-generated trampolines set the ELF GNU_STACK header RWE. The WSL2
+# kernel rejects this (mprotect EINVAL). Must be cleared on the BUILD tree
+# BEFORE waf install, because waf install copies the .so files and then
+# immediately runs catalo/fort.1 (which imports them). If we wait until
+# after waf install the catalo step fails first.
+log "[7.5b] Clearing execstack flags in build tree (pre-install)"
+find "$P_CODEASTER/src/build/mpi/release" -name "*.so" ! -type l | while read so; do
+  if readelf -lW "$so" 2>/dev/null | grep -q 'GNU_STACK.*RWE'; then
+    patchelf --clear-execstack "$so" 2>/dev/null || true
+  fi
+done
+ok "build-tree execstack flags cleared"
 
 # ---------------------------------------------------------------------------
 # 7.6 — waf install
@@ -283,7 +308,8 @@ ok "code_aster ${CA_VER} installed at $CA_INSTALL"
 #     code_aster's shared libs can be imported.
 log "Clearing execstack flag from code_aster Fortran libraries"
 for so in "$CA_INSTALL/lib64/aster/"*.so; do
-  if readelf -l "$so" 2>/dev/null | grep -qE 'GNU_STACK.*RWE|RWE'; then
+  [ -L "$so" ] && continue
+  if readelf -lW "$so" 2>/dev/null | grep -q 'GNU_STACK.*RWE'; then
     patchelf --clear-execstack "$so" 2>/dev/null && log "  cleared: $(basename $so)" || true
   fi
 done
@@ -395,9 +421,39 @@ if [ -f "$PROFILE_SH" ] && ! grep -qF "$OPAL_MARK" "$PROFILE_SH"; then
 export OPAL_PREFIX="$P_OPENMPI"
 export MPI_ROOT="$P_OPENMPI"
 export MPIEXEC_EXECUTABLE="$P_OPENMPI/bin/mpiexec"
+# Our OpenMPI is built --with-pmix=internal. SALOME's env_launch.sh also leaks
+# PMIX_INSTALL_PREFIX/PMIX_PREFIX=BINARIES-CO7/openmpi; combined with our
+# OPAL_PREFIX that produces "conflicting OPAL vs PMIx install" and orte_init
+# aborts (-127). Unset them so OMPI falls back to its internal PMIx.
+unset PMIX_INSTALL_PREFIX PMIX_PREFIX
 EOF
 fi
 ok "OpenMPI OPAL_PREFIX override in place"
+
+# (g) Python-stack isolation from the SALOME session (Option 1: strict isolation).
+#     run_aster runs as a SEPARATE process from the SALOME GUI, but when launched
+#     from a SALOME session it inherits SALOME's PYTHONPATH/PYTHONHOME/LD_LIBRARY_PATH.
+#     Both code_aster's interpreter ($P_PYTHON, /opt/fem/python39) and SALOME's
+#     bundled interpreter are Python 3.9, so SALOME's site-packages are NOT
+#     version-partitioned apart and would shadow code_aster's numpy/medcoupling/
+#     petsc4py -> import clashes. Drop PYTHONHOME and strip every SALOME
+#     (BINARIES-CO7) field from PYTHONPATH/LD_LIBRARY_PATH so run_aster always
+#     resolves against code_aster's own /opt/fem Python 3.9 stack.
+PYISO_MARK="FEM-compilation: python-stack isolation"
+if [ -f "$PROFILE_SH" ] && ! grep -qF "$PYISO_MARK" "$PROFILE_SH"; then
+  log "Adding SALOME Python-stack isolation to profile.sh"
+  cat >> "$PROFILE_SH" <<EOF
+
+# --- $PYISO_MARK (keep run_aster on code_aster's own Python 3.9) ---
+# SALOME's bundled Python is also 3.9; its site-packages are not version-tagged
+# apart and would shadow code_aster's numpy/medcoupling/petsc4py. Remove any
+# SALOME (BINARIES-CO7) path fields and unset PYTHONHOME.
+unset PYTHONHOME
+PYTHONPATH="\$(printf '%s' "\${PYTHONPATH:-}" | tr ':' '\\n' | grep -v 'BINARIES-CO7' | paste -sd: - || true)"; export PYTHONPATH
+LD_LIBRARY_PATH="\$(printf '%s' "\${LD_LIBRARY_PATH:-}" | tr ':' '\\n' | grep -v 'BINARIES-CO7' | paste -sd: - || true)"; export LD_LIBRARY_PATH
+EOF
+fi
+ok "SALOME Python-stack isolation in place"
 
 # ---------------------------------------------------------------------------
 # 7.7 — Validation

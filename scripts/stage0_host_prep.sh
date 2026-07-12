@@ -35,7 +35,8 @@ APT_TOOLCHAIN=(gcc-11 g++-11 gfortran-11)
 APT_BUILD=(make cmake ninja-build git wget curl ca-certificates
            pkg-config autoconf automake libtool m4 patch bison flex
            python3 python3-dev python3-venv python3-pip python3-numpy
-           zlib1g-dev libxml2-dev libncurses-dev tk-dev gettext bc file)
+           zlib1g-dev libxml2-dev libncurses-dev tk-dev gettext bc file
+           patchelf)
 
 # Numerical: system OpenBLAS (C ABI stable; matches container serial OpenBLAS).
 APT_NUMERIC=(libopenblas-dev)

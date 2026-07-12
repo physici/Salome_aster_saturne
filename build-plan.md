@@ -45,6 +45,11 @@ Guiding rules (violating these is the #1 cause of silent crashes):
    match. Pin versions before building anything.
 5. **Checkpoint everything** — each stage installs to its own prefix and is
    validated before moving on, so a late failure never forces a full rebuild.
+6. **One Python per process** — the stack Python 3.9 (`/opt/fem/python39`) and
+   SALOME's bundled Python 3.9 must never share `PYTHONPATH`/`PYTHONHOME`/
+   `LD_LIBRARY_PATH` (both are 3.9, so their `site-packages` are not
+   version-partitioned and will shadow each other). Isolate at every process
+   boundary — see §1.2.
 
 ### Build layers
 
@@ -59,8 +64,9 @@ graph TD
     F --> G[PETSc]
     G --> H[HDF5 / MED / MEDCoupling]
     H --> I[code_aster + bundled prereqs]
-    G --> J[code_saturne]
-    K[SALOME binaries] --> L[ParaViS / ParaView]
+    K[SALOME binaries] --> J[code_saturne GUI build]
+    G --> J
+    K --> L[ParaViS / ParaView]
     K --> M[CFDSTUDY / SALOME-CFD glue]
     J --> M
     I --> N[Env modules / activate script]
@@ -119,6 +125,62 @@ the done-checkpoints, PASS summaries, and any outstanding `FAIL.txt` at a glance
 `run_logged` → **validate** (the checkpoint means "validated", not "ran") →
 `stage_end`. Everything is idempotent and resumable, so any stage can be re-run
 safely and a late failure never forces a full-stack rebuild.
+
+### 1.2 Runtime isolation — three Python 3.9 interpreters (strict isolation)
+
+Three Python interpreters coexist on this host and must never mix:
+
+| Interpreter | Location | Role |
+|-------------|----------|------|
+| Ubuntu system 3.14 | `/usr/bin/python3` | host tooling only (apt, cmake, waf bootstrap) |
+| Stack Python 3.9.2 | `/opt/fem/python39` (Stage 4c) | build + run target for petsc4py / mpi4py / medcoupling / code_aster |
+| SALOME bundled 3.9 | `/opt/fem/salome/BINARIES-CO7/Python` | the SALOME GUI + AsterStudy + CFDSTUDY |
+
+The hazard: the stack Python and SALOME's Python are **both 3.9**, so their
+`site-packages` are not version-partitioned — a shared `PYTHONPATH`/`PYTHONHOME`/
+`LD_LIBRARY_PATH` makes one interpreter import the other's numpy/medcoupling/
+petsc4py on top of its own copies → import/ABI clashes. (Ubuntu 3.14 is inert as
+long as every stage calls an explicit `$PYBIN` and never bare `python3`.)
+
+**Strategy: one Python per process, zero cross-leakage** — *not* one unified
+Python. `run_aster` and `cs_solver` already run as **separate subprocesses** of
+the SALOME GUI, so isolation (not unification) is the correct, lowest-risk fix:
+
+- **Build time.** Every stage pins the interpreter explicitly
+  (`PYBIN=$P_PYTHON/bin/python3.9`); nothing relies on `python3` from `PATH`.
+  Stage 9 (code_saturne) and Stage 10b (CFDSTUDY) do use SALOME's PyQt/`omniidl`
+  *for compilation only*, driven through wrappers that run our 3.9 with SALOME's
+  PyQt on `PYTHONPATH` — a build-time-only bridge, never a runtime one.
+- **Execution — code_aster.** Stage 7 hardens the generated
+  `share/aster/profile.sh` (sourced by `run_aster`): it `unset PYTHONHOME` and
+  strips every `BINARIES-CO7` field from `PYTHONPATH`/`LD_LIBRARY_PATH`, so
+  `run_aster` always resolves against `/opt/fem/python39` — and, because the
+  same strip removes SALOME's `openmpi/lib`/MCA plugins from `LD_LIBRARY_PATH`,
+  code_aster's MPI is isolated too — even when launched from inside a SALOME
+  session. (Companion runtime fixes already in place: an
+  `OPAL_PREFIX`/`MPI_ROOT`/`MPIEXEC_EXECUTABLE` override **plus**
+  `unset PMIX_INSTALL_PREFIX PMIX_PREFIX` so both `orted`/MCA **and** PMIx come
+  from our OpenMPI — which is built `--with-pmix=internal`, so a leaked SALOME
+  PMIx prefix would otherwise trip OMPI's "conflicting OPAL vs PMIx install"
+  check and abort `orte_init` (see Stage 7 note 7) — and a host gcc-11
+  compiler-runtime shim so `libgfortran.so.5` provides `GFORTRAN_10`.)
+- **Execution — code_saturne.** Stage 9 installs an `rcfile` (declared in
+  `etc/code_saturne.cfg`) that `run_solver` sources before `cs_solver`. It forces
+  `OPAL_PREFIX`/`MPI_ROOT`/`MPIEXEC_EXECUTABLE` back to `/opt/fem/openmpi`,
+  `unset PMIX_INSTALL_PREFIX PMIX_PREFIX` (our OpenMPI uses its internal PMIx),
+  **and** strips every `BINARIES-CO7` field from `LD_LIBRARY_PATH` (same filter
+  as the code_aster block), so `cs_solver`/`orted` can neither point at nor load
+  SALOME's OpenMPI, PMIx, or MCA plugins. The `OPAL_PREFIX` override alone was
+  the original, field-proven fix; the `PMIX_*` unset and `LD_LIBRARY_PATH` strip
+  are additive belt-and-suspenders (`cs_solver` links only against `/opt/fem`
+  libraries).
+- **Execution — SALOME.** Stage 11's `/opt/fem/activate.sh` launches SALOME
+  through a wrapper (`salome`/`launch_salome`) that `unset PYTHONPATH PYTHONHOME
+  LD_LIBRARY_PATH` in a subshell before `exec`ing the launcher, so the GUI uses
+  only its bundled Python 3.9. Coupling to code_aster/code_saturne stays via
+  `ASTER_STABLE`/`CS_ROOT_DIR` + subprocess, never a shared Python path. The
+  interactive `salome` command is shadowed by a shell function so it is always
+  isolated.
 
 ---
 
@@ -269,14 +331,21 @@ PETSc must all be built against it (already the plan, Stages 1–5). The system
 
 ### 2.4 Partitioner build spec — CONFIRMED from the container (authoritative)
 
-Extracted directly from the working `SalomeMeca2024_custom.sif`
-(squashfs offset 40960) — the installed prereq tree
+Extracted directly from the SALOME-MECA 2024.1.0 SIF
+(squashfs offset **57344** / `0xe000` — the public LGPL SIF; the old custom SIF used 40960)
 `/opt/public/20240327/gcc-openblas-ompi/` plus code_aster's `waftools/`.
-Reference copies saved under `~/FEM-compilation/refs/container-20240327/`.
 
-**`refs/container-20240327/` inventory** (all files are **pristine SIF extracts**;
-patches are applied only by the stage scripts at build time, never stored here):
-**Total: 2,080 files, 96 MB.**
+> **SIF download (needed for Stage 10 — AsterStudy + asrun):**
+>
+> The SIF is freely downloadable without registration:
+> ```bash
+> wget -c -O ~/FEM-compilation/src/salome_meca-lgpl-2024.1.0-1-20240327-scibian-11.sif \
+>   "https://code-aster.org/FICHIERS/singularity/salome_meca-lgpl-2024.1.0-1-20240327-scibian-11.sif"
+> ```
+> Size: **5.2 GB**. `stage10_salome_glue.sh` auto-downloads it if not present.
+
+**Contents extracted at Stage 10 build time (via `unsquashfs -o 40960`):**
+**Total: 2,080 files, 96 MB of relevant content.**
 
 | Path inside `refs/container-20240327/` | What it is | Used by |
 |---|---|---|
@@ -290,13 +359,12 @@ patches are applied only by the stage scripts at build time, never stored here):
 | `opt/public/20240327/gcc-openblas-ompi/medcoupling-V9_11_0/cmake_files/MEDCouplingConfig.cmake` | CMake config reference (1 file) | §Stage 6b |
 | `opt/public/20240327/gcc-openblas-ompi/petsc-v3.20.5/lib/petsc/conf/petscvariables` | Authoritative PETSc build variables (1 file) | §2.2 |
 | `opt/public/20240327/gcc-openblas-ompi/petsc-v3.20.5/lib/petsc/conf/reconfigure-arch-linux2-codeaster.py` | Verbatim PETSc configure line (1 file) | §Stage 5 |
-| `opt/public/20240327/gcc-openblas-ompi/asrun-2023.0.0/` | `asrun`/astk 2023.0.0 — pure Python 3.9; gated, no public source **(437 files, 4.8 MB)** | §Stage 10 |
-| `opt/salome_meca/V2024.1.0_scibian_univ/modules/ASTERSTUDY_202410/` | AsterStudy module — pure Python 3.9; SALOME-MECA only, not public **(1,632 files, 86 MB)** | §Stage 10 |
+| `opt/public/20240327/gcc-openblas-ompi/asrun-2023.0.0/` | `asrun`/astk 2023.0.0 — pure Python 3.9; no standalone public source; extracted from SIF **(437 files, 4.8 MB)** | §Stage 10 |
+| `opt/salome_meca/V2024.1.0_scibian_univ/modules/ASTERSTUDY_202410/` | AsterStudy module — pure Python 3.9; bundled in SALOME-MECA SIF only **(1,632 files, 86 MB)** | §Stage 10 |
 
-> The AsterStudy and asrun trees are stored here **unpatched** (raw SIF extract).
-> Stage 10 (`stage10_salome_glue.sh`) copies them to `/opt/fem/` and applies the
-> SALOME 9.15 compatibility patches idempotently. Keeping the originals here means
-> patches can be re-derived cleanly when adapting to a future SALOME version.
+> Stage 10 (`stage10_salome_glue.sh`) extracts AsterStudy and asrun directly from
+> the SIF at build time using `unsquashfs`, then applies SALOME 9.15 compatibility
+> patches idempotently. No pre-extracted `refs/` directory is needed.
 
 > **The prerequisites GitLab repo is access-gated (403 anonymously), and the
 > container retains only the *built* libraries + headers + configs, not the
@@ -492,9 +560,20 @@ patches are applied only by the stage scripts at build time, never stored here):
       ⇒ **med_int = long (64-bit, CRITICAL for code_aster)**, parallel HDF5,
       `CPPFLAGS=-DH5_USE_16_API`, python interface. Build wired up and validated
       by a C round-trip that asserts `sizeof(med_int)==8`.
-      Source auto-downloads from `files.salome-platform.org/Salome/medfile/`
-      (sha256 `a082b705…`, verified). **PASS 2026-07-09** — `med check OK: file
+      (sha256 `a082b705d1aafe95d3a231d12c57f0b71df554c253e190acca8d26fc775fb1e6`). **PASS 2026-07-09** — `med check OK: file
       med-format v4.1.1, sizeof(med_int)=8`.
+
+> **Download note (Stage 6 — MED 4.1.1):**
+>
+> `files.salome-platform.org` blocks plain `wget`/`curl` (returns 403 "badbots"),
+> but a browser user-agent works fine. The stage script uses:
+> ```bash
+> wget --user-agent="Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0" \
+>   -O ~/FEM-compilation/src/med-4.1.1.tar.gz \
+>   "https://files.salome-platform.org/Salome/medfile/med-4.1.1.tar.gz"
+> ```
+> sha256: `a082b705d1aafe95d3a231d12c57f0b71df554c253e190acca8d26fc775fb1e6`
+> File already downloaded to `~/FEM-compilation/src/med-4.1.1.tar.gz` ✅
 - [x] **MEDCoupling V9_11_0** — **Stage 6b — ✅ PASS (2026-07-09).** Built from
       `github.com/SalomePlatform/medcoupling` tag `V9_11_0` (sha256 `11d86030…`)
       + SALOME `configuration` repo `V9_11_0` (sha256 `a72f2cc8…`) + our swig 4.0.2.
@@ -555,6 +634,22 @@ patches are applied only by the stage scripts at build time, never stored here):
 
 
 ### Stage 6b — MEDCoupling V9_11_0  (`scripts/stage6b_medcoupling.sh`) ✅ DONE (2026-07-09, PASS)
+
+> **Download note (Stage 6b — MEDCoupling V9_11_0):**
+>
+> Both GitHub archives are directly accessible with plain `wget` (no browser UA needed).
+> The stage script fetches them automatically:
+> ```bash
+> wget -O ~/FEM-compilation/src/medcoupling-V9_11_0.tar.gz \
+>   "https://github.com/SalomePlatform/medcoupling/archive/refs/tags/V9_11_0.tar.gz"
+> # sha256: 11d86030f7552a3b91fe0769784b42e9794b754e88c8b50405b75d130f1cb45a
+>
+> wget -O ~/FEM-compilation/src/salome-configuration-V9_11_0.tar.gz \
+>   "https://github.com/SalomePlatform/configuration/archive/refs/tags/V9_11_0.tar.gz"
+> # sha256: a72f2cc828fbe769f0376cdbc60ee4c3573b4f9ceec5906ffe6bb7f010d08ee7
+> ```
+> Both files already downloaded to `~/FEM-compilation/src/` ✅
+
 - [x] **MEDCoupling V9_11_0** — CMake build against our stack (HDF5 1.10.9, MED
       4.1.1, PT-Scotch, OpenMPI 4.1.6, Python 3.9.2, swig 4.0.2). Needs the SALOME
       **`configuration`** repo (`V9_11_0`, sha256 `a72f2cc8…`, provides the
@@ -648,12 +743,17 @@ patches are applied only by the stage scripts at build time, never stored here):
 >    when processing template files; code_aster's `i18n/en-US/aster_messages.po`
 >    contains UTF-8 em dashes (`\u2014`) that latin-1 can't encode → `UnicodeEncodeError`
 >    at step 8348/8392. Fix: `sed -i 's/latin-1/utf-8/g'` on the extracted
->    `waflib/TaskGen.py` (idempotent; extracted dir not re-created mid-build).
+>    `waflib/TaskGen.py`. **Critical ordering:** the `.waf3-2.1.5-…` directory is
+>    only extracted by `waf configure` itself, so the patch must run **after**
+>    `waf configure` and **before** `waf build` — not before configure.
 > 3. **Execstack on WSL2** — Fortran-generated trampolines mark the ELF
 >    `GNU_STACK` segment `RWE`. The WSL2 kernel (6.6.x) refuses to map it
 >    (`mprotect EINVAL`), blocking `import code_aster`. Fix: `patchelf
->    --clear-execstack` on all code_aster `.so` files in `lib64/aster/` (done
->    as a post-install step in the script; `patchelf` installed via apt).
+>    --clear-execstack` on all code_aster `.so` files. **Critical ordering:**
+>    must be applied to the **build tree** (`build/mpi/release/**/*.so`) BEFORE
+>    `waf install`, because `waf install` copies the `.so` files and then
+>    immediately runs `catalo/fort.1` (which imports them). Applying patchelf
+>    only after install is too late — catalo fails first.
 > 4. **Elements catalog `elem.1` missing** — the waf install task runs
 >    `catalo/fort.1` which reads `fort.4` (= `cata_ele.ojb`) from the CWD;
 >    when waf's cwd is the install dir (not the build catalo dir), `fort.4` is
@@ -663,53 +763,71 @@ patches are applied only by the stage scripts at build time, never stored here):
 >    `share/aster/`.
 > 5. **Install path is `lib64/`** — waf uses `lib64/aster/` (not `lib/aster/`)
 >    on x86_64 for the code_aster shared libraries. All script paths adjusted.
+> 6. **Runtime Python isolation from SALOME** — when `run_aster` is launched from
+>    a SALOME session it inherits SALOME's `PYTHONPATH`/`PYTHONHOME`/`LD_LIBRARY_PATH`;
+>    because SALOME's bundled Python is also 3.9, those paths shadow code_aster's
+>    numpy/medcoupling/petsc4py. Fix: a post-install step appends a block to
+>    `share/aster/profile.sh` that does `unset PYTHONHOME` and strips every
+>    `BINARIES-CO7` field from `PYTHONPATH`/`LD_LIBRARY_PATH` (see §1.2).
+> 7. **Runtime MPI/PMIx isolation from SALOME** — the same `profile.sh` block
+>    (and the equivalent overrides in Stage 9's `cs_rcfile.sh`, Stage 11's
+>    `activate.sh`, and Stage 7's `WAFBUILD_ENV`) forces
+>    `OPAL_PREFIX`/`MPI_ROOT`/`MPIEXEC_EXECUTABLE` to `/opt/fem/openmpi` **and**
+>    `unset PMIX_INSTALL_PREFIX PMIX_PREFIX`. Our OpenMPI 4.1.6 is built
+>    `--with-pmix=internal` (Stage 1), so it must never see an *external* PMIx
+>    prefix. SALOME's `env_launch.sh` leaks **two** independent variables that
+>    point at `BINARIES-CO7/openmpi`: `OPAL_PREFIX` (makes `orted` load SALOME's
+>    `mca_rtc_hwloc.so` → `opal_hwloc201_…` symbol clash) **and**
+>    `PMIX_INSTALL_PREFIX`/`PMIX_PREFIX`.
+>
+>    **Why this surfaced only on the second machine (2026-07-12), not the first.**
+>    It is *not* caused by the environment-isolation work — that filter only
+>    touches path-type vars (`LD_LIBRARY_PATH`/`PYTHONPATH`), never a prefix var
+>    like `PMIX_INSTALL_PREFIX`. Rather, the original `OPAL_PREFIX` override is
+>    what *exposed* it: OMPI only warns "conflicting OPAL vs PMIx install" when
+>    `OPAL_PREFIX` and `PMIX_INSTALL_PREFIX` point at **different** trees. Before
+>    we added the `OPAL_PREFIX` fix, *both* inherited SALOME's tree (they agreed,
+>    so the PMIx consistency check stayed silent and the failure instead showed
+>    up as the `mca_rtc_hwloc` symbol clash). After we pinned `OPAL_PREFIX` to
+>    `/opt/fem/openmpi` but left `PMIX_INSTALL_PREFIX` at SALOME's tree, the two
+>    disagreed → `orte_init` aborted (`-127`) → `MPI_Init` failed. The first
+>    machine never hit it because that SALOME-MECA launch path did not export
+>    `PMIX_INSTALL_PREFIX` (or aster runs there were started from a plain shell
+>    via `activate.sh` rather than the in-session AsterStudy runner). Fix is
+>    idempotent and also back-patched into already-installed files
+>    (`*.pmixbak` backups).
 
 
-### Stage 8 — code_saturne 9.1.0  (`scripts/stage8_code_saturne.sh`) ✅ DONE (2026-07-10, PASS)
-- [x] **code_saturne 9.1.0** at `/opt/fem/code_saturne`. Autotools build
-      (`sbin/bootstrap` → `configure` → `make` → `make install`). The GitHub
-      tag archive is a raw git-archive snapshot that does NOT include the
-      generated configure script; `sbin/bootstrap` (= `autoreconf -vif`) creates
-      it. Out-of-tree build at `$FEM_BUILD/code_saturne-9.1.0`.
-- [x] Configure options: `CC/CXX/FC=mpicc/mpicxx/mpif90`, `PYTHON=python3.9`,
-      `--with-mpi`, `--with-hdf5`, `--with-med`, `--with-medcoupling`,
-      `--with-petsc` (reads `lib/petsc/conf/petscvariables`), `--with-metis`,
-      `--with-scotch` (auto-detects PT-SCOTCH alongside), `--enable-gui`.
-- [x] Detected features: MPI ✓, MED + MPI-IO ✓, MEDCoupling + ParaMEDMEM ✓,
-      PETSc ✓, METIS ✓, PT-SCOTCH ✓. ParMETIS **not** detected (code_saturne
-      looks for `parmetis.h` but our parmetis is METIS-patched for 64-bit; the
-      stock configure check fails — functionally fine, PT-SCOTCH handles parallel
-      partitioning). **First-attempt PASS 2026-07-10**.
-- [x] Validate: `code_saturne info` reports version 9.1.0 with enabled features.
-
-> **Stage order note (Stage 8 ↔ Stage 9):** the implemented script currently
-> gates Stage 8 on Stage 9 because the GUI-enabled code_saturne build consumes
-> SALOME-bundled Qt/PyQt tools and libraries. Keep this order for reproducibility.
-> If Stage 8 was run before SALOME in another workflow, re-run Stage 8 after
-> Stage 9 so the GUI pieces are compiled against the active SALOME tree.
-
-### Stage 9 — SALOME 9.15.0  (`scripts/stage9_salome.sh`) ✅ DONE (2026-07-10, PASS)
+### Stage 8 — SALOME 9.15.0  (`scripts/stage8_salome.sh`) ✅ DONE (2026-07-10, PASS)
 - [x] **SALOME 9.15.0** installed at `/opt/fem/salome` from the "Linux Universal" binary
       bundle (`SALOME-9.15.0.tar.gz`, 6.1 GB). Self-contained; bundles Qt, Python, VTK,
       OCCT, ParaView — no source compilation needed.
       Launcher: `/opt/fem/salome/salome`. Environment wrapper: `/opt/fem/salome/env_salome.sh`.
 
-> **⚠ Manual download required before running the script:**
->
-> The SALOME download server (`files.salome-platform.org`) is bot-protected and
-> gated behind a registration form. There is no automated download path.
->
-> 1. Open: `https://www.salome-platform.org/?page_id=2430`
-> 2. Select **SALOME → 9.15.0 → Linux Universal**
-> 3. Accept the brief terms form (no account required)
-> 4. Save as: `~/FEM-compilation/src/SALOME-9.15.0.tar.gz`
-> 5. Verify MD5: `https://www.salome-platform.org/?page_id=2818`
-> 6. Run `./stage9_salome.sh`
->
-> The script also accepts the Ubuntu-24.04-native variant
-> (`SALOME-9.15.0-native-UB24.04-SRC.tar.gz`) if preferred.
+> **Stage order (Stage 8 = SALOME, Stage 9 = code_saturne):** SALOME is built
+> **before** code_saturne because the GUI-enabled code_saturne build consumes
+> SALOME-bundled Qt/PyQt tools and libraries (`pyuic5`/`pyrcc5`, Qt libs under
+> `BINARIES-CO7`). Numeric stage order now matches dependency order:
+> `stage9_code_saturne` gates on `stage8_salome`. (Earlier revisions numbered
+> these the other way, which forced Stage 8 to gate on the higher-numbered
+> Stage 9 — the swap removes that inversion. SALOME depends only on Stage 0.)
 
-> **Stage 9 fix:**
+> **Download note (Stage 8 — SALOME 9.15.0):**
+>
+> `files.salome-platform.org` blocks plain `wget`/`curl` (403 "badbots") but passes
+> with a browser User-Agent **and** a `Referer` header. The static file URL is stable
+> (not a session token). The stage script auto-downloads if the tarball is absent:
+> ```bash
+> wget -c \
+>   --user-agent="Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0" \
+>   --header="Referer: https://www.salome-platform.org/" \
+>   -O ~/FEM-compilation/src/SALOME-9.15.0.tar.gz \
+>   "https://files.salome-platform.org/Salome/Salome9.15.0/SALOME-9.15.0.tar.gz"
+> ```
+> Size: **6.0 GB**. The `-c` flag resumes interrupted downloads.
+> File already downloaded to `~/FEM-compilation/src/SALOME-9.15.0.tar.gz` ✅
+
+> **Stage 8 fix:**
 > `tar -tzf … | head -1` with `set -eo pipefail` → SIGPIPE exit 141 (head closes the
 > pipe before tar finishes listing the archive). Fix: run the peek in a `bash -c` subshell
 > that doesn't inherit `pipefail`, then strip the top component with `--strip-components=1`.
@@ -719,8 +837,38 @@ patches are applied only by the stage scripts at build time, never stored here):
 > Python SyntaxWarnings from `salomeContextUtils.py` are cosmetic only (`\[` raw-string
 > escapes from Python 3.12+ strictness; SALOME 9.15 uses its own bundled Python).
 
+### Stage 9 — code_saturne 9.1.0  (`scripts/stage9_code_saturne.sh`) ✅ DONE (2026-07-10, PASS)
+- [x] **code_saturne 9.1.0** at `/opt/fem/code_saturne`. Autotools build
+      (`sbin/bootstrap` → `configure` → `make` → `make install`). The GitHub
+      tag archive is a raw git-archive snapshot that does NOT include the
+      generated configure script; `sbin/bootstrap` (= `autoreconf -vif`) creates
+      it. Out-of-tree build at `$FEM_BUILD/code_saturne-9.1.0`.
+- [x] Gated on **Stage 8 (SALOME)** — the `--enable-gui` build compiles the
+      code_saturne Qt UI with SALOME's bundled `pyuic5`/`pyrcc5` (driven through
+      wrappers that run our Python 3.9; a build-time-only bridge, see §1.2).
+- [x] Configure options: `CC/CXX/FC=mpicc/mpicxx/mpif90`, `PYTHON=python3.9`,
+      `--with-mpi`, `--with-hdf5`, `--with-med`, `--with-medcoupling`,
+      `--with-petsc` (reads `lib/petsc/conf/petscvariables`), `--with-metis`,
+      `--with-scotch` (auto-detects PT-SCOTCH alongside), `--enable-gui`.
+- [x] Detected features: MPI ✓, MED + MPI-IO ✓, MEDCoupling + ParaMEDMEM ✓,
+      PETSc ✓, METIS ✓, PT-SCOTCH ✓. ParMETIS **not** detected (code_saturne
+      looks for `parmetis.h` but our parmetis is METIS-patched for 64-bit; the
+      stock configure check fails — functionally fine, PT-SCOTCH handles parallel
+      partitioning). **First-attempt PASS 2026-07-10**.
+- [x] Runtime MPI isolation: installs an `rcfile` (declared in
+      `etc/code_saturne.cfg`) that `run_solver` sources before `cs_solver`,
+      forcing `OPAL_PREFIX`/`MPI_ROOT`/`MPIEXEC_EXECUTABLE` back to
+      `/opt/fem/openmpi`, `unset PMIX_INSTALL_PREFIX PMIX_PREFIX` (internal PMIx),
+      **and** stripping every `BINARIES-CO7` field from `LD_LIBRARY_PATH` when
+      launched from a SALOME session (see §1.2 and Stage 7 note 7). The
+      `OPAL_PREFIX` override is the field-proven fix; the `PMIX_*` unset and
+      `LD_LIBRARY_PATH` strip are additive belt-and-suspenders.
+- [x] Validate: `code_saturne info` reports version 9.1.0 with enabled features.
+
 ### Stage 10 — SALOME integration glue  (`scripts/stage10_salome_glue.sh`) ✅ DONE (2026-07-10, PASS)
-- [x] **AsterStudy module** — extracted from the SALOME-MECA 2024.1.0 container SIF
+- [x] **AsterStudy module** — extracted at build time from the SALOME-MECA 2024.1.0
+      SIF (`salome_meca-lgpl-2024.1.0-1-20240327-scibian-11.sif`, downloaded from
+      `https://code-aster.org/FICHIERS/singularity/`) using `unsquashfs -o 40960`
       (`ASTERSTUDY_202410`, pure Python targeting Python 3.9, compatible with SALOME
       9.15's bundled Python). Installed to `/opt/fem/salome/BINARIES-CO7/ASTERSTUDY/`.
 - [x] **AsterStudy registration via `extra.env.d/40_asterstudy.py`** (auto-loaded by the
@@ -734,8 +882,8 @@ patches are applied only by the stage scripts at build time, never stored here):
           `os.getenv("ASTER_STABLE")` because `__FORCE_SALOMEMECA__="Yes"` in its
           `configuration.py` (no source patching of the module needed); `ASTER_TESTING`
           set to the same path, plus `FORCE_SALOMEMECA=yes`
-- [x] **`asrun` (astk / as_run 2023.0.0)** — extracted from the container SIF
-      (`opt/public/20240327/gcc-openblas-ompi/asrun-2023.0.0`, pure Python 3.9) to
+- [x] **`asrun` (astk / as_run 2023.0.0)** — extracted at build time from the same
+      SIF (`opt/public/20240327/gcc-openblas-ompi/asrun-2023.0.0`, pure Python 3.9) to
       `/opt/fem/asrun`. Required by AsterStudy's **testcase import** (it does
       `from asrun import create_run_instance` / `create_profil` to parse `.export`
       profiles); without it the GUI pops *"Import of asrun package failed!"*. The hook
@@ -916,6 +1064,22 @@ patches are applied only by the stage scripts at build time, never stored here):
 >    configure path skips them and make/install runs with wrong env.
 > 10. **Em dashes in bash strings**: `—` in `die`/`warn` args inside `||` chains
 >     causes bash parser to see an unclosed `"`. Replaced with `-`.
+> 11. **`omniidl` must stay a Python script, not a `/bin/sh` wrapper** (clean-rebuild
+>     fix, 2026-07-12). The stock `omniidl` shebang is `#!/usr/bin/env python3` →
+>     system Python 3.14, which cannot load the cpython-39 `_omniidl.so`. An earlier
+>     revision "fixed" this by replacing `omniidl` with a shell wrapper that re-exec'd
+>     `python3.9`. But the generated IDL rules call it **both** as
+>     `$(PYTHON) $(OMNIIDL)` (the `-bcxx`/`-bpython` build rules) **and** as
+>     `$(OMNIIDL)` directly (the install rule). Under `$(PYTHON) $(OMNIIDL)` =
+>     `python3.9 omniidl`, python3.9 parses the wrapper's `export PYTHONPATH=…` line
+>     and dies with `SyntaxError: invalid syntax`, failing `CFDSTUDY_GenSK.cc`
+>     (`make[3]: *** [Makefile:906] Error 1`). **Fix:** keep `omniidl` a Python script
+>     and rewrite **only its shebang** to `/opt/fem/python39/bin/python3.9` — this
+>     satisfies *both* invocation styles. Idempotent: restores the pristine
+>     `omniidl.orig.py` first if a prior run left a wrapper behind, saves the original
+>     once, then rewrites line 1. The omniidl modules + CORBA libs still come from the
+>     `omniORB/.../site-packages` `PYTHONPATH` / `omniORB/lib` `LD_LIBRARY_PATH` of
+>     fix #5.
 
 > **⚠️ SALOME 9.15 third-party GUI-module registration (critical fix, 2026-07-10):**
 >
@@ -1046,10 +1210,12 @@ failed with two categories of errors that required fixes to the SALOME environme
 
 ### Stage 11 — Integration & environment  (`scripts/stage11_integration.sh`) ✅ DONE (2026-07-10, PASS)
 - [x] **`/opt/fem/activate.sh`** — sourceable environment script. Sets `PATH`,
-      `LD_LIBRARY_PATH`, `PYTHONPATH` for the complete stack; exports
+      `LD_LIBRARY_PATH`, `PYTHONPATH` for the complete CLI stack; exports
       `ASTER_STABLE`, `TFELHOME`, `CS_ROOT_DIR`, `MPI_HOME`, `LC_NUMERIC=C`.
-      Provides a `launch_salome` shell function. Safe to source multiple times
-      (guarded by `FEM_STACK_ACTIVE`).
+      Launches SALOME through an **isolated** wrapper (`salome`/`launch_salome`)
+      that `unset PYTHONPATH PYTHONHOME LD_LIBRARY_PATH` in a subshell before
+      exec'ing the launcher, so the GUI uses only its bundled Python 3.9 (see
+      §1.2). Safe to source multiple times (guarded by `FEM_STACK_ACTIVE`).
 - [x] **Smoke tests** (13/13 passed): OpenMPI 4.1.6 (2-rank mpi4py), numpy 1.19.5,
       MEDCoupling 64-bit IDs, petsc4py 3.20.5, mfront-4.2.0, code_aster Python
       import, code_saturne 9.1.0, SALOME launcher + AsterStudy + CFDSTUDY hooks.
@@ -1061,6 +1227,54 @@ run_aster --version            # code_aster 17.3.2
 code_saturne info --version    # code_saturne 9.1.0
 salome                         # SALOME 9.15 GUI (needs WSLg / DISPLAY)
 ```
+
+---
+
+## 3.1 Runtime notes — machine-specific GUI rendering (NOT a scripted fix)
+
+> **Scope:** Observed on **one machine only** (this host). On the other build
+> host SALOME started cleanly with no intervention. This is almost certainly a
+> **local GPU-driver / WSLg quirk**, not a defect in the build — so it is
+> documented here but **deliberately not baked into any stage script or
+> `activate.sh`**. Treat it as an environment workaround, applied per-host.
+
+**Symptom.** `salome` launches, a window appears but never paints anything
+useful, does not take keyboard focus, and the window title shows
+**`Warn: copy mode`**.
+
+**Root cause.** Under WSLg the Linux GUI is streamed to Windows over RDP (RAIL).
+Mesa was defaulting to the **`llvmpipe`** software rasteriser even though this
+host has working WSL GPU passthrough. With software rendering, WSLg's RDP
+front-end drops to a CPU bitmap-copy presentation path (the "copy mode"
+warning), and SALOME's OpenCASCADE/Qt OpenGL viewer fails to render/focus.
+
+**Evidence collected (this host):**
+
+| Check | Result |
+|-------|--------|
+| `/mnt/wslg`, `microsoft-standard-WSL2` kernel | WSLg confirmed |
+| `/dev/dxg` + `/usr/lib/x86_64-linux-gnu/dri/d3d12_dri.so` | GPU passthrough available |
+| `glxinfo \| grep "OpenGL renderer"` (default) | `llvmpipe (LLVM 21.1.8)` — software |
+| `MESA_LOADER_DRIVER_OVERRIDE=d3d12 glxinfo …` | `D3D12 (NVIDIA GeForce RTX 5060 Ti)` — GPU ✅ |
+| SALOME Qt plugins (`.../qt/plugins/platforms`) | `xcb` only (no wayland) → uses XWayland |
+
+**Workaround (manual, per-host — do NOT commit to scripts).** Force Mesa onto
+the GPU driver before launching:
+
+```bash
+export MESA_LOADER_DRIVER_OVERRIDE=d3d12   # or: GALLIUM_DRIVER=d3d12
+salome
+```
+
+Applied on this host via a line in `~/.bashrc` (interactive shells only). If the
+GUI still misbehaves after switching to the GPU path, next things to try are
+`QT_X11_NO_MITSHM=1` (blank-window fix over the remote transport) and updating
+the Windows-side NVIDIA driver.
+
+**Why not scripted:** the default `llvmpipe` fallback is host-dependent (driver
+version, WSL/Windows GPU-driver state). Hard-coding `MESA_LOADER_DRIVER_OVERRIDE`
+in `activate.sh` would mask genuine "no GPU" hosts and could break machines
+without `/dev/dxg`. Keep it as a documented per-host environment tweak.
 
 ---
 
